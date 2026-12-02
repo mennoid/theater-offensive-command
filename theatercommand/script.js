@@ -68,6 +68,15 @@ const TRANSPORT_MODES = {
   spoor:       { label: 'Spoorweg', speedKmU: 40, riskMod: 0.4, maxKm: 999, fuelCost: 0 },
 };
 
+// Net als vrachtwagens komen helikopters en treinstellen uit een gedeelde, eindige pool —
+// geen voertuigen beschikbaar = geen konvooi in die modus. capacityTon = laadvermogen per
+// voertuig/stel, gebruikt om te bepalen hoeveel eenheden een zending reserveert.
+const VEHICLE_POOL = {
+  vrachtwagen: { key: 'trucks', maxKey: 'trucksMax', capacityTon: 20, label: 'vrachtwagen(s)' },
+  helikopter:  { key: 'helicopters', maxKey: 'helicoptersMax', capacityTon: 2, label: 'helikopter(s)' },
+  spoor:       { key: 'trains', maxKey: 'trainsMax', capacityTon: 400, label: 'treinstel(len)' },
+};
+
 const QUOTES = {
   classIII: '"Amateurs discuss tactics; professionals discuss logistics." — vaak toegeschreven aan Omar Bradley.',
   km150: 'De Wehrmacht in 1941 stagneerde niet door gebrek aan moed, maar door gebrek aan Heizöl.',
@@ -149,7 +158,7 @@ function newGameState(scenarioId, difficultyId, sandboxOpts) {
     stage: 'planning', // 'planning' (Fase 0, vóór dag 1) -> 'operation'
     day: 1, phase: 0,
     weather: 'droog', season: 'zomer', mudFactor: 0,
-    units: [], nodes: [], corridors: [], enemy: [], convoys: [], mapMarkers: [], flowPulses: [],
+    units: [], nodes: [], corridors: [], enemy: [], convoys: [], mapMarkers: [], flowPulses: [], bridges: [],
     ooda: { observe: 1.0, orient: 1.0, decide: 1.0, act: 1.0 },
     politicalCapital: CFG.START_POLITICAL,
     aiAdvice: [], events: [], eventLog: [], messages: [],
@@ -159,9 +168,13 @@ function newGameState(scenarioId, difficultyId, sandboxOpts) {
     fog: null, gameOver: null,
     hqNodeId: null,
     stats: { transportLossesTon: 0, transportTotalTon: 0, enemyEliminated: 0, decideDurations: [] },
-    transport: { trucks: 0, trucksMax: 0, lastProductionDay: 0 },
+    transport: { trucks: 0, trucksMax: 0, helicopters: 0, helicoptersMax: 0, trains: 0, trainsMax: 0, lastProductionDay: 0 },
   };
   s.transport.trucksMax = clamp(Math.round(gridW * 4 * troopMult), 80, 320);
+  s.transport.helicoptersMax = clamp(Math.round(gridW * 0.5 * troopMult), 10, 40);
+  s.transport.trainsMax = clamp(Math.round(gridW * 0.15 * troopMult), 3, 12);
+  s.transport.helicopters = s.transport.helicoptersMax;
+  s.transport.trains = s.transport.trainsMax;
   s.transport.trucks = s.transport.trucksMax;
 
   genTerrain(s, scenario);
@@ -344,7 +357,7 @@ function mkPlannedNode(s, type, x, y, n) {
     id: uid('nd'), type, name: `${t.label} ${n} (gepland)`,
     x: clamp(x, 0, s.gridW - 1), y: clamp(y, 0, s.gridH - 1),
     stock: {}, capacity: {}, delivered: {}, vulnerability: terrainVulnerability(s, x, y), underAttackUntil: 0,
-    planned: true, active: false,
+    planned: true, active: false, secured: false,
   };
   t.classes.forEach(c => { node.capacity[c] = capBase * (DAY_CLASSES.includes(c) ? 1 : 0.6); node.stock[c] = 0; node.delivered[c] = 0; });
   s.nodes.push(node);
@@ -366,7 +379,7 @@ function genNodes(s) {
       id: uid('nd'), type: 'hub', name: `${t.label} ${(++n)}`,
       x: clamp(xFrac * (w - 1), 0, w - 1), y: clamp(yFrac * (h - 1), 0, h - 1),
       stock: {}, capacity: {}, delivered: {}, vulnerability: rngRange(0.05, 0.2), underAttackUntil: 0,
-      planned: false, active: true, // "ijzeren berg": via spoor uit het thuisland al gevuld
+      planned: false, active: true, secured: true, // "ijzeren berg": via spoor uit het thuisland al gevuld
     };
     t.classes.forEach(c => {
       node.capacity[c] = NODE_CAP_BASE.hub * (DAY_CLASSES.includes(c) ? 1 : 0.6);
@@ -386,10 +399,53 @@ function genNodes(s) {
   for (let i = 0; i < counts.medical; i++) mkPlanned('medical', 0.05 + rng() * 0.3, rng());
 }
 
+// Waar kruist het rechte pad tussen a en b een rivier? Geeft het kruispunt terug (of null) —
+// dat is de locatie van een brug op een vast aangelegde corridor (spoor/weg).
+function riverCrossingPoint(s, a, b) {
+  const steps = 14;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+    if (isRiverTile(s, x, y)) return { x, y };
+  }
+  return null;
+}
+function registerBridgeIfRiverCrossing(s, corridor, a, b) {
+  const pt = riverCrossingPoint(s, a, b);
+  if (pt) s.bridges.push({ id: uid('brg'), corridorId: corridor.id, x: pt.x, y: pt.y, saboteurDownUntil: 0 });
+}
+
 function genCorridors(s) {
+  s.bridges = [];
   const hubs = s.nodes.filter(n => n.type === 'hub');
   const distr = s.nodes.filter(n => n.type === 'distributie');
   const farps = s.nodes.filter(n => n.type === 'farp');
+
+  // Vast spoorwegnetwerk: verbindt alle hubs en distributiepunten in één aaneengesloten keten
+  // (dichtstbijzijnde-buur-volgorde) zodat elke strategische hub en elk distributiepunt vanaf
+  // dag 1 op het spoor aangesloten is. Deze backbone ligt vast voor de rest van het spel —
+  // spelers kunnen hem niet uitbreiden of ontmantelen, enkel (tijdelijk) afgesneden zien raken
+  // door sabotage of vijandelijke aanwezigheid.
+  const railNodes = [...hubs, ...distr];
+  if (railNodes.length >= 2) {
+    const remaining = railNodes.slice(1);
+    let current = railNodes[0], step = 0;
+    while (remaining.length) {
+      remaining.sort((p, q) => dist(p, current) - dist(q, current));
+      const next = remaining.shift();
+      const cor = {
+        id: uid('cor'), name: `Spoorlijn ${++step}`,
+        nodeChain: [current.id, next.id], mode: 'spoor', fixed: true,
+        vulnerability: rngRange(0.05, 0.2), status: 'veilig', recentLossPct: 0, lossWindow: [],
+      };
+      s.corridors.push(cor);
+      registerBridgeIfRiverCrossing(s, cor, current, next);
+      current = next;
+    }
+  }
+
+  // Lokale weg-aftakkingen naar FARP's: dynamisch per hub-sector, net als voorheen. Dit zijn
+  // geen vaste infrastructuur — spelers kunnen ze later loskoppelen/opheffen.
   const nCorridors = clamp(Math.round(s.gridW / 4), 6, 12);
   for (let i = 0; i < nCorridors; i++) {
     const hub = hubs[i % hubs.length];
@@ -400,11 +456,13 @@ function genCorridors(s) {
       .sort((a, b) => a.x - b.x).slice(0, 2);
     const chain = [hub, ...chainDistr, ...chainFarp].filter(Boolean);
     if (chain.length < 2) continue;
-    s.corridors.push({
+    const cor = {
       id: uid('cor'), name: `Corridor ${String.fromCharCode(65 + i)}`,
-      nodeChain: chain.map(n => n.id), mode: i % 3 === 0 ? 'spoor' : 'weg',
+      nodeChain: chain.map(n => n.id), mode: 'weg',
       vulnerability: rngRange(0.05, 0.25), status: 'veilig', recentLossPct: 0, lossWindow: [],
-    });
+    };
+    s.corridors.push(cor);
+    for (let k = 0; k < chain.length - 1; k++) registerBridgeIfRiverCrossing(s, cor, chain[k], chain[k + 1]);
   }
 }
 
@@ -501,7 +559,10 @@ function advancePhase() {
 
   updateWeather(s);
   updateTransportProduction(s);
+  replenishHubs(s);
   moveUnits(s);
+  updateNodeSecurity(s);
+  updateCorridorFrontStatus(s);
   resupplyCorridorsAndNodes(s);
   processAutoOrders(s);
   resolveConvoys(s);
@@ -542,14 +603,33 @@ function updateWeather(s) {
   s.mudFactor = (s.weather === 'modderig') ? 0.5 : (s.weather === 'sneeuw' ? 0.35 : 0);
 }
 
-// Productie in het thuisland levert een beperkt, geleidelijk aantal nieuwe vrachtwagens.
+// Productie in het thuisland levert een beperkt, geleidelijk aantal nieuwe vrachtwagens,
+// helikopters en treinstellen — elk tegen hun eigen (lagere) productietempo, want zware
+// transportmiddelen zijn schaarser en duurder dan vrachtwagens.
 function updateTransportProduction(s) {
   if (s.phase !== 0 || s.day - s.transport.lastProductionDay < 5) return;
   s.transport.lastProductionDay = s.day;
-  const add = Math.max(2, Math.round(s.transport.trucksMax * 0.04));
-  s.transport.trucksMax += add;
-  s.transport.trucks += add;
-  s.messages.push(mkMsg(`Productie thuisland: ${add} nieuwe vrachtwagens toegevoegd aan de transportpool (${s.transport.trucks}/${s.transport.trucksMax}).`, 'good'));
+  const addTrucks = Math.max(2, Math.round(s.transport.trucksMax * 0.04));
+  s.transport.trucksMax += addTrucks;
+  s.transport.trucks += addTrucks;
+  s.messages.push(mkMsg(`Productie thuisland: ${addTrucks} nieuwe vrachtwagens toegevoegd aan de transportpool (${s.transport.trucks}/${s.transport.trucksMax}).`, 'good'));
+
+  const addHeli = Math.max(1, Math.round(s.transport.helicoptersMax * 0.02));
+  s.transport.helicoptersMax += addHeli;
+  s.transport.helicopters += addHeli;
+
+  const addTrains = s.transport.trainsMax * 0.015 >= 1 ? Math.round(s.transport.trainsMax * 0.015) : (rng() < 0.3 ? 1 : 0);
+  if (addTrains > 0) { s.transport.trainsMax += addTrains; s.transport.trains += addTrains; }
+}
+
+// Strategische hubs krijgen een gestage aanvoer vanuit het thuisland via spoor, los van het
+// corridor-netwerk — elke dag +1,1% van de capaciteit per klasse (over 90 dagen bijna een
+// volledige herbevoorrading als de hub helemaal leeggetrokken zou zijn).
+function replenishHubs(s) {
+  if (s.phase !== 0) return;
+  s.nodes.filter(n => n.type === 'hub' && nodeUsable(n)).forEach(n => {
+    Object.keys(n.capacity).forEach(c => { n.stock[c] = clamp(n.stock[c] + n.capacity[c] * 0.011, 0, n.capacity[c]); });
+  });
 }
 
 function nearestNode(s, unit, classesNeeded) {
@@ -572,9 +652,25 @@ function moveUnits(s) {
     const fuelOk = u.stock.III > 0.2, foodOk = u.stock.I > 0.1;
     if (!fuelOk) { u.status = 'static'; continue; }
     const ut = UNIT_TYPES[u.type];
-    const tx = Math.floor(u.x), ty = Math.floor(u.y);
-    const terrain = (s.terrainGrid[ty] && s.terrainGrid[ty][tx]) ? s.terrainGrid[ty][tx].terrain : 'open';
+    // terrainAt() rondt af (net als isRiverTile/bridge-plaatsing) i.p.v. af te kappen, anders
+    // kan een eenheid exact op een geregistreerd brugpunt staan en toch een ander terreintype
+    // treffen dan waarop de brug is geplaatst.
+    const terrain = terrainAt(s, u.x, u.y);
     let speedMod = TERRAIN[terrain].speedMod * (1 - s.mudFactor);
+    if (terrain === 'rivier') {
+      const nearBridge = (s.bridges || []).some(b => !(b.saboteurDownUntil && b.saboteurDownUntil > s.day) && dist(u, b) < 15);
+      if (nearBridge) {
+        speedMod = 0.85 * (1 - s.mudFactor); // brug: vrijwel normale oversteeksnelheid
+        u.degradedFlags.noBridging = false;
+      } else if (u.stock.IX >= 2) {
+        u.stock.IX -= 2; // geïmproviseerde oversteek: pioniersmateriaal (Class IX) vereist
+        speedMod *= 0.5; // nog trager dan de normale rivierstraf
+        u.degradedFlags.noBridging = false;
+      } else {
+        speedMod *= 0.15; // geen brug, geen pioniersmateriaal: vrijwel tot stilstand
+        u.degradedFlags.noBridging = true;
+      }
+    } else { u.degradedFlags.noBridging = false; }
     if (!supported) speedMod *= 0.35; // ver buiten 150km-drempel: zware degradatie
     if (!foodOk) speedMod *= 0.5;
     const kmPerPhase = (ut.speedKmDag / CFG.PHASES_PER_DAY) * speedMod;
@@ -589,10 +685,33 @@ function moveUnits(s) {
   }
 }
 
+// Een node is "secured" zodra eigen troepen er ooit binnen bereik zijn geweest — front-lijn
+// passage is blijvend: eenmaal gezuiverd gebied valt niet terug achter het front totdat het
+// expliciet wordt afgesneden (sabotage/bruggen), niet simpelweg omdat de eenheid doorreist.
+function updateNodeSecurity(s) {
+  for (const nd of s.nodes) {
+    if (nd.secured) continue;
+    if (s.units.some(u => u.lossesFrac < 1 && dist(u, nd) < 20)) nd.secured = true;
+  }
+}
+
+// Een corridor-segment is afgesneden ("achter vijandelijke linies") zolang een node in de
+// keten nog niet gezuiverd is én er een levende vijand in de buurt zit. Hubs zijn per
+// definitie in het thuisland en tellen nooit als onveilig.
+function updateCorridorFrontStatus(s) {
+  for (const cor of s.corridors) {
+    const chain = cor.nodeChain.map(id => s.nodes.find(n => n.id === id)).filter(Boolean);
+    cor.frontCut = chain.some(nd => nd.type !== 'hub' && !nd.secured &&
+      s.enemy.some(e => !e.eliminated && dist(e, nd) < 20));
+  }
+}
+
 function resupplyCorridorsAndNodes(s) {
   // Voorraad "stroomt" langs elke corridor-keten van hoog naar laag echelon, beperkt door capaciteit & kwetsbaarheid.
   for (const cor of s.corridors) {
-    if (cor.underConstruction) continue; // corridor in aanleg voert nog niets af
+    // Corridor in aanleg, volledig onderbroken (>40% uitval of brug plat), of nog niet
+    // gezuiverd van vijandelijke aanwezigheid (frontCut) voert niets af.
+    if (cor.underConstruction || cor.status === 'onderbroken' || cor.frontCut) continue;
     const chain = cor.nodeChain.map(id => s.nodes.find(n => n.id === id)).filter(Boolean);
     for (let i = 0; i < chain.length - 1; i++) {
       const from = chain[i], to = chain[i + 1];
@@ -706,20 +825,22 @@ function sendSupply(s, sourceId, targetId, targetType, cls, amount, mode) {
   amount = Math.min(amount, source.stock[cls] || 0);
   if (amount <= 0.01) return { ok: false, msg: 'Onvoldoende voorraad op bronlocatie.' };
 
-  // Vrachtwagens komen uit een gedeelde, eindige pool (~20 ton/wagen) — geen wagens beschikbaar = geen konvooi.
-  let trucksReserved = 0;
-  if (mode === 'vrachtwagen') {
-    trucksReserved = Math.max(1, Math.ceil(amount / 20));
-    if (s.transport.trucks < trucksReserved) {
-      return { ok: false, msg: `Onvoldoende vrachtwagens beschikbaar (${s.transport.trucks}/${trucksReserved} nodig) — transportpool uitgeput.` };
+  // Vrachtwagens, helikopters en treinstellen komen elk uit hun eigen gedeelde, eindige pool —
+  // geen voertuigen beschikbaar in die modus = geen konvooi.
+  let vehiclesReserved = 0;
+  const vp = VEHICLE_POOL[mode];
+  if (vp) {
+    vehiclesReserved = Math.max(1, Math.ceil(amount / vp.capacityTon));
+    if (s.transport[vp.key] < vehiclesReserved) {
+      return { ok: false, msg: `Onvoldoende ${vp.label} beschikbaar (${s.transport[vp.key]}/${vehiclesReserved} nodig) — transportpool uitgeput.` };
     }
-    s.transport.trucks -= trucksReserved;
+    s.transport[vp.key] -= vehiclesReserved;
   }
 
   const { km, eta, risk } = transferEtaRisk(s, source, target, mode);
   source.stock[cls] -= amount;
   s.convoys.push({
-    id: uid('cv'), sourceId, targetId, targetType, cls, amount, mode, km, risk, trucksReserved,
+    id: uid('cv'), sourceId, targetId, targetType, cls, amount, mode, km, risk, vehiclesReserved,
     startPhase: absPhase(s), etaPhases: Math.max(0.25, eta / CFG.PHASE_HOURS),
     fromX: source.x, fromY: source.y, toX: target.x, toY: target.y,
   });
@@ -738,12 +859,13 @@ function resolveConvoys(s) {
     const lost = cv.amount - delivered;
     s.stats.transportTotalTon += cv.amount;
     s.stats.transportLossesTon += lost;
-    if (cv.trucksReserved) {
-      const trucksLost = Math.round(cv.trucksReserved * lostFrac);
-      s.transport.trucks = clamp(s.transport.trucks + (cv.trucksReserved - trucksLost), 0, s.transport.trucksMax);
-      if (trucksLost > 0) {
-        s.transport.trucksMax = Math.max(0, s.transport.trucksMax - trucksLost);
-        s.messages.push(mkMsg(`${trucksLost} vrachtwagen(s) permanent verloren bij dit konvooi.`, 'warn'));
+    if (cv.vehiclesReserved) {
+      const vp = VEHICLE_POOL[cv.mode];
+      const lostCount = Math.round(cv.vehiclesReserved * lostFrac);
+      s.transport[vp.key] = clamp(s.transport[vp.key] + (cv.vehiclesReserved - lostCount), 0, s.transport[vp.maxKey]);
+      if (lostCount > 0) {
+        s.transport[vp.maxKey] = Math.max(0, s.transport[vp.maxKey] - lostCount);
+        s.messages.push(mkMsg(`${lostCount} ${vp.label} permanent verloren bij dit konvooi.`, 'warn'));
       }
     }
     if (cv.targetType === 'unit') {
@@ -1279,12 +1401,15 @@ function enemyAiAct(s) {
 /* 7. EVENT CARDS                                                          */
 /* ---------------------------------------------------------------------- */
 const EVENT_POOL = [
-  { id: 'brug', w: 3, title: 'Brug opgeblazen', text: 'Spoorlijn onderbroken. Herstel: 3-5 dagen, of pontonbrug (1 dag, 50% capaciteit).',
-    apply: s => { const cor = rngPick(s.corridors.filter(c => c.mode === 'spoor')) || rngPick(s.corridors); if (cor) {
-      cor.vulnerability = clamp(cor.vulnerability + 0.4, 0, 0.95); cor.bridgeDownUntil = s.day + rngInt(3, 5);
-      const chain = cor.nodeChain.map(id => s.nodes.find(n => n.id === id)).filter(Boolean);
-      if (chain.length) { const mid = chain[Math.floor(chain.length / 2)]; pushMarker(s, mid.x, mid.y, '🌉', '#ff3333', Math.max(1, cor.bridgeDownUntil - s.day)); }
-    } } },
+  { id: 'brug', w: 3, title: 'Brug gesaboteerd', text: 'Een brug op het netwerk wordt gesaboteerd en is 7 dagen onbruikbaar voor verkeer ter plaatse.',
+    apply: s => {
+      const bridge = rngPick((s.bridges || []).filter(b => !(b.saboteurDownUntil && b.saboteurDownUntil > s.day)));
+      if (!bridge) return;
+      bridge.saboteurDownUntil = s.day + 7;
+      const cor = s.corridors.find(c => c.id === bridge.corridorId);
+      if (cor) { cor.vulnerability = clamp(cor.vulnerability + 0.4, 0, 0.95); cor.bridgeDownUntil = s.day + 7; }
+      pushMarker(s, bridge.x, bridge.y, '🌉', '#ff3333', 7);
+    } },
   { id: 'sabotage', w: 3, title: 'Sabotage in de achterhoede', text: 'Civiele transporteurs weigeren te rijden. Class I-voorraad daalt 30% voor 2 dagen.',
     apply: s => { s.nodes.forEach(n => { if ('I' in n.stock) n.stock.I *= 0.7; }); } },
   { id: 'dronezwerm', w: 3, title: 'Drone-zwerm aanval', text: '20+ FPV-drones richten zich op een corridor. Escortes vereist, of 12u vertraging.',
@@ -1383,9 +1508,10 @@ function nodesShareCorridor(s, aId, bId) {
   return s.corridors.some(c => c.nodeChain.includes(aId) && c.nodeChain.includes(bId));
 }
 
+// Spoor ('spoor') is géén optie meer voor door spelers aangelegde links — het spoorwegnet ligt
+// vast vanaf dag 1 (zie genCorridors) en kan niet worden uitgebreid, enkel tijdelijk uitvallen.
 function corridorLinkMode(s, a, b) {
   if (lineCrossesRiver(s, a, b)) return 'water';
-  if ((a.type === 'hub' || a.type === 'distributie') && (b.type === 'hub' || b.type === 'distributie')) return 'spoor';
   return 'weg';
 }
 
@@ -1414,6 +1540,7 @@ function completeCorridorLink(s, fromId, toId) {
 function removeNodeFromCorridor(s, corridorId, nodeId) {
   const cor = s.corridors.find(c => c.id === corridorId);
   if (!cor) return { ok: false, msg: 'Corridor niet gevonden.' };
+  if (cor.fixed) return { ok: false, msg: 'Dit is vaste spoorinfrastructuur en kan niet worden ontmanteld — enkel sabotage of vijandelijke aanwezigheid kan hem tijdelijk afsnijden.' };
   cor.nodeChain = cor.nodeChain.filter(id => id !== nodeId);
   if (cor.nodeChain.length < 2) {
     s.corridors = s.corridors.filter(c => c.id !== cor.id);
@@ -1427,6 +1554,7 @@ function removeNodeFromCorridor(s, corridorId, nodeId) {
 function deleteCorridor(s, corridorId) {
   const cor = s.corridors.find(c => c.id === corridorId);
   if (!cor) return { ok: false, msg: 'Corridor niet gevonden.' };
+  if (cor.fixed) return { ok: false, msg: 'Dit is vaste spoorinfrastructuur en kan niet worden ontmanteld — enkel sabotage of vijandelijke aanwezigheid kan hem tijdelijk afsnijden.' };
   s.corridors = s.corridors.filter(c => c.id !== corridorId);
   s.messages.push(mkMsg(`Corridor opgeheven: ${cor.name}.`, 'warn'));
   return { ok: true };
@@ -1539,6 +1667,8 @@ function renderMap() {
     const modeStyle = CORRIDOR_MODE_STYLE[cor.mode] || CORRIDOR_MODE_STYLE.weg;
     if (cor.underConstruction) {
       ctx.strokeStyle = '#ffbf00'; ctx.setLineDash([3, 3]); ctx.lineWidth = modeStyle.width * 0.7; ctx.globalAlpha = 0.55;
+    } else if (cor.frontCut) {
+      ctx.strokeStyle = '#777777'; ctx.setLineDash([2, 4]); ctx.lineWidth = modeStyle.width * 0.7; ctx.globalAlpha = 0.5;
     } else {
       ctx.strokeStyle = cor.status === 'onderbroken' ? '#ff3333' : cor.status === 'onder_druk' ? '#ffbf00' : '#4caf50';
       ctx.setLineDash(modeStyle.dash);
@@ -1550,6 +1680,11 @@ function renderMap() {
     chain.forEach((n, i) => { const { px, py } = mapToPx(s, n.x, n.y); if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); });
     ctx.stroke();
     ctx.setLineDash([]); ctx.globalAlpha = 1;
+    if (cor.frontCut) {
+      const mid = chain[Math.floor(chain.length / 2)];
+      const { px, py } = mapToPx(s, mid.x, mid.y);
+      ctx.fillStyle = '#777777'; ctx.font = '10px monospace'; ctx.fillText('🚧', px - 5, py - 8);
+    }
     if (cor.escortUntil && cor.escortUntil > absPhase(s)) {
       const mid = chain[Math.floor(chain.length / 2)];
       const { px, py } = mapToPx(s, mid.x, mid.y);
@@ -1567,6 +1702,17 @@ function renderMap() {
     const cvColor = { I: '#4caf50', III: '#cccccc', IV: '#b5a642', V: '#ff3333', VI: '#87ceeb', VII: '#6f8a3f', VIII: '#e0e0e0', IX: '#ffbf00', X: '#7ec8e3' }[fp.cls] || '#87ceeb';
     ctx.beginPath(); ctx.arc(px, py, 1.8, 0, Math.PI * 2);
     ctx.fillStyle = cvColor; ctx.globalAlpha = 0.5; ctx.fill(); ctx.globalAlpha = 1;
+  }
+
+  // bruggen: vaste terreininfrastructuur, altijd zichtbaar (geen fog of war — het zijn
+  // geografische kenmerken, geen inlichtingen). Rood/doorgestreept = door sabotage uitgeschakeld.
+  for (const b of (s.bridges || [])) {
+    const { px, py } = mapToPx(s, b.x, b.y);
+    const down = b.saboteurDownUntil && b.saboteurDownUntil > s.day;
+    ctx.font = '12px monospace'; ctx.textAlign = 'center';
+    ctx.fillStyle = down ? '#ff3333' : '#c9b37a';
+    ctx.fillText(down ? '✕' : '🌉', px, py + 4);
+    ctx.textAlign = 'left';
   }
 
   // nodes
@@ -1789,14 +1935,20 @@ function renderClasses(s) {
 
 function renderTransport(s) {
   const el = document.getElementById('transport-list');
-  const pct = s.transport.trucksMax > 0 ? s.transport.trucks / s.transport.trucksMax * 100 : 0;
-  const pctCls = pct > 40 ? '' : pct > 15 ? 'warn' : 'crit';
-  let html = `<div class="card"><div class="card-title">🚚 Vrachtwagenpool</div>
-    <div class="bar-row"><div class="bar-track"><div class="bar-fill ${pctCls}" style="width:${pct}%"></div></div><span class="bar-val">${s.transport.trucks}/${s.transport.trucksMax}</span></div>
-    <div class="card-sub">Elke fase 5 dagen: kleine productieaanvulling. Verliezen bij vijandelijke aanvallen zijn permanent.</div></div>`;
+  const poolBar = (icon, label, have, max, sub) => {
+    const pct = max > 0 ? have / max * 100 : 0;
+    const pctCls = pct > 40 ? '' : pct > 15 ? 'warn' : 'crit';
+    return `<div class="card"><div class="card-title">${icon} ${label}</div>
+      <div class="bar-row"><div class="bar-track"><div class="bar-fill ${pctCls}" style="width:${pct}%"></div></div><span class="bar-val">${have}/${max}</span></div>
+      <div class="card-sub">${sub}</div></div>`;
+  };
+  let html = poolBar('🚚', 'Vrachtwagenpool', s.transport.trucks, s.transport.trucksMax, 'Elke fase 5 dagen: kleine productieaanvulling. Verliezen bij vijandelijke aanvallen zijn permanent.');
+  html += poolBar('🚁', 'Helikopterpool', s.transport.helicopters, s.transport.helicoptersMax, 'Snel en flexibel, maar schaars — groeit trager dan de vrachtwagenpool.');
+  html += poolBar('🚂', 'Treinstellenpool', s.transport.trains, s.transport.trainsMax, 'Hoogste capaciteit per eenheid, maar zeer beperkt aantal beschikbaar.');
   s.corridors.forEach(cor => {
-    const tag = cor.status === 'onderbroken' ? 'tag-crit' : cor.status === 'onder_druk' ? 'tag-warn' : 'tag-ok';
-    html += `<div class="card"><div class="card-title">${cor.name} <span class="tag ${tag}">${cor.status}</span></div>
+    const tag = cor.frontCut ? 'tag-warn' : cor.status === 'onderbroken' ? 'tag-crit' : cor.status === 'onder_druk' ? 'tag-warn' : 'tag-ok';
+    const statusLabel = cor.frontCut ? 'afgesneden (vijandelijk gebied)' : cor.status;
+    html += `<div class="card"><div class="card-title">${cor.name}${cor.fixed ? ' 🔒' : ''} <span class="tag ${tag}">${statusLabel}</span></div>
       <div class="card-sub">Modus: ${cor.mode} · Kwetsbaarheid: ${Math.round(cor.vulnerability * 100)}% · Nodes: ${cor.nodeChain.length}</div></div>`;
   });
   el.innerHTML = html || '<div class="card-sub">Geen corridors.</div>';
@@ -2046,7 +2198,7 @@ function openNodeModal(nodeId, presetTargetKey) {
     ${(() => {
       const myCors = s.corridors.filter(c => c.nodeChain.includes(nd.id));
       const list = myCors.length
-        ? myCors.map(c => `<div class="bar-row"><span class="bar-label" style="width:auto;flex:1;">${c.name}${c.underConstruction ? ' 🚧' : ''}</span><button class="unlink-cor-btn" data-cor="${c.id}" style="padding:2px 8px;font-size:0.68rem;">✂️ Loskoppelen</button></div>`).join('')
+        ? myCors.map(c => `<div class="bar-row"><span class="bar-label" style="width:auto;flex:1;">${c.name}${c.underConstruction ? ' 🚧' : ''}${c.fixed ? ' 🔒' : ''}</span>${c.fixed ? '' : `<button class="unlink-cor-btn" data-cor="${c.id}" style="padding:2px 8px;font-size:0.68rem;">✂️ Loskoppelen</button>`}</div>`).join('')
         : '<p class="card-sub">Nog geen corridor-verbindingen.</p>';
       return list;
     })()}
@@ -2112,9 +2264,10 @@ function openNodeModal(nodeId, presetTargetKey) {
     const { km, eta, risk } = transferEtaRisk(s, nd, target, mode);
     const totalAmt = picks.reduce((a, p) => a + p.amt, 0);
     let txt = `Afstand ${fmt1(km)}km · ETA ${fmt1(eta)}u · risico onderweg ${Math.round(risk * 100)}% · totaal ${fmt1(totalAmt)}t in ${picks.length} klasse${picks.length > 1 ? 's' : ''}`;
-    if (mode === 'vrachtwagen') {
-      const trucksNeeded = picks.reduce((a, p) => a + Math.max(1, Math.ceil(p.amt / 20)), 0);
-      txt += ` · vrachtwagens nodig: ${trucksNeeded} (pool: ${s.transport.trucks}/${s.transport.trucksMax})`;
+    const vp = VEHICLE_POOL[mode];
+    if (vp) {
+      const vehiclesNeeded = picks.reduce((a, p) => a + Math.max(1, Math.ceil(p.amt / vp.capacityTon)), 0);
+      txt += ` · ${vp.label} nodig: ${vehiclesNeeded} (pool: ${s.transport[vp.key]}/${s.transport[vp.maxKey]})`;
     }
     document.getElementById('send-eta-risk').textContent = txt;
   }
@@ -2200,7 +2353,8 @@ function openCorridorModal(corridorId) {
   const escorted = cor.escortUntil && cor.escortUntil > absPhase(s);
   setModal(`
     <h2>${cor.name}</h2>
-    <p>Status: <strong>${cor.status}</strong> · Modus: ${CORRIDOR_MODE_LABEL[cor.mode] || cor.mode} · Kwetsbaarheid: ${Math.round(cor.vulnerability * 100)}%${escorted ? ' · 🛡 escorte actief' : ''}${bridgeDown ? ` · brug plat tot dag ${cor.bridgeDownUntil}` : ''}</p>
+    <p>Status: <strong>${cor.frontCut ? 'afgesneden (vijandelijk gebied)' : cor.status}</strong> · Modus: ${CORRIDOR_MODE_LABEL[cor.mode] || cor.mode}${cor.fixed ? ' 🔒 vaste infrastructuur' : ''} · Kwetsbaarheid: ${Math.round(cor.vulnerability * 100)}%${escorted ? ' · 🛡 escorte actief' : ''}${bridgeDown ? ` · brug gesaboteerd tot dag ${cor.bridgeDownUntil}` : ''}</p>
+    ${cor.frontCut ? '<p class="card-sub">🚧 Deze route loopt nog door niet-gezuiverd gebied — er is vijandelijke aanwezigheid bij een node in de keten die nog niet door eigen troepen is bezet. Rukt uw mobiele troepen op tot voorbij dat punt om de route te openen.</p>' : ''}
     <p class="card-sub">Keten: ${chainNames}</p>
     <h3>Acties</h3>
     <p style="font-size:0.8rem;">Een escorte verlaagt de kwetsbaarheid direct, maar bindt een pantser/artillerie-eenheid 24u (die kan dan niet oprukken). Herrouteren verdeelt de last over een naburige corridor.</p>
@@ -2208,13 +2362,14 @@ function openCorridorModal(corridorId) {
       <button id="cor-escort" class="primary">Wijs escorte toe</button>
       <button id="cor-reroute">Herrouteer via secundaire corridor</button>
     </div>
-    <div class="modal-actions"><button id="cor-delete" class="danger">🗑 Corridor opheffen</button></div>
+    ${cor.fixed ? '' : '<div class="modal-actions"><button id="cor-delete" class="danger">🗑 Corridor opheffen</button></div>'}
     <div class="modal-actions"><button id="modal-close">Sluiten</button></div>
   `);
   document.getElementById('modal-close').onclick = closeModal;
   document.getElementById('cor-escort').onclick = () => { const r = assignEscort(s, cor.id); if (!r.ok) s.messages.push(mkMsg(r.msg, 'crit')); closeModal(); renderAll(); };
   document.getElementById('cor-reroute').onclick = () => { const r = rerouteCorridor(s, cor.id); if (!r.ok) s.messages.push(mkMsg(r.msg, 'crit')); closeModal(); renderAll(); };
-  document.getElementById('cor-delete').onclick = () => { deleteCorridor(s, cor.id); closeModal(); renderAll(); };
+  const delBtn = document.getElementById('cor-delete');
+  if (delBtn) delBtn.onclick = () => { const r = deleteCorridor(s, cor.id); if (!r.ok) s.messages.push(mkMsg(r.msg, 'crit')); closeModal(); renderAll(); };
 }
 
 function openBuildNodeChooser() {
@@ -2642,11 +2797,13 @@ function showRulesModal() {
     <p><strong>A. Voorraden verplaatsen</strong> — klik een node op de kaart, vink één of meer klassen aan en kies per klasse de hoeveelheid als percentage van de maximale capaciteit, en kies een transportmodus. Voor de bestemming kun je uit een lijst kiezen óf op "🗺️ Kies bestemming op kaart" klikken en de bestemming direct aanwijzen (geldige doelen lichten geel op). ETA en onderweg-risico worden live getoond voordat je verstuurt; elke aangevinkte klasse wordt als apart konvooi verstuurd. Dit is ook hoe je een geplande node activeert. Hover over een node om te zien welke eenheden hij momenteel bevoorraadt.</p>
     <p><strong>B. Depots bouwen of verplaatsen</strong> — twee routes, ook tijdens de operatie: "📍 Locatie plannen" (gratis, activeer later via een konvooi — net als in de planningsfase) of "🏗 Nieuwe node bouwen" (directe kost + gegarandeerde bouwtijd, voor een spoedlocatie). Terrein telt mee: bos/heuvel geven dekking (lagere kwetsbaarheid), open veld is blootgesteld, en op een rivier kun je niet bouwen. Tijdens het plaatsen zie je een live preview (terrein, geschatte kwetsbaarheid, afstand tot dichtstbijzijnde node). Elke geactiveerde node (behalve de vaste spoorweghubs) kan verplaatst worden mét resterende voorraad — evacuatieverlies hangt af van het type (mobiele micro-depots verplaatsen het makkelijkst).</p>
     <p><strong>C. Prioriteiten stellen</strong> — klik een eenheid en zet P1 (kritiek) t/m P4 (laag). Hogere prioriteit krijgt voorrang bij schaarse transportcapaciteit en weegt zwaarder in AI-adviezen. Hover over een eenheid om zijn objectief (bestemming, resterende afstand, ETA) te zien.</p>
-    <p><strong>D. Corridors aanleggen, beveiligen of herrouteren</strong> — <strong>rechtsklik</strong> een node voor een contextmenu: "Corridor koppelen vanaf hier" (klik daarna een tweede node om te verbinden — modus spoor/weg/water wordt automatisch bepaald) of "Loskoppelen" van een bestaande corridor. Zelfde acties staan ook als knoppen in het node-venster. Een handmatig aangelegde corridor kost tijd en materiaal (net als het bouwen van een node); de gratis basisverbinding die een nieuwe node automatisch krijgt bij activatie is puur minimale bereikbaarheid. Linkerklik op een corridorlijn: wijs een escorte toe, herrouteer, of hef de corridor op.</p>
+    <p><strong>D. Corridors aanleggen, beveiligen of herrouteren</strong> — <strong>rechtsklik</strong> een node voor een contextmenu: "Corridor koppelen vanaf hier" (klik daarna een tweede node om te verbinden — modus weg/water wordt automatisch bepaald) of "Loskoppelen" van een bestaande corridor. Zelfde acties staan ook als knoppen in het node-venster. Het <strong>spoorwegnetwerk</strong> (🔒) ligt vooraf getekend vast tussen alle strategische hubs en distributiepunten — spelers kunnen het niet uitbreiden of ontmantelen, enkel escorteren of (passief) zien afgesneden raken. Een handmatig aangelegde weg/water-corridor kost tijd en materiaal (net als het bouwen van een node); de gratis basisverbinding die een nieuwe node automatisch krijgt bij activatie is puur minimale bereikbaarheid. Linkerklik op een corridorlijn: wijs een escorte toe, herrouteer, of hef de corridor op (niet mogelijk voor vaste spoorlijnen).</p>
     <p><strong>E. AI-advies beoordelen</strong> — het OLBM-paneel rechts geeft elke fase adviezen, inclusief bevoorradingsaanvragen. Hover over een adviescard om de betrokken eenheid/node te laten oplichten op de kaart. Per advies: <strong>Accept</strong> (exact uitvoeren), <strong>Adjust</strong> (percentage aanpassen), of <strong>Ignore</strong>. Genegeerde adviezen tellen mee in je Decision Debt, geëvalueerd in de einddebriefing.</p>
     <p><strong>F. Strategische directives</strong> — elke 10 dagen een keuze van hoger commando. Accepteren geeft politiek krediet maar verhoogt logistiek risico; weigeren is veiliger maar kost krediet. Onder 20% krediet word je vervangen als J-4.</p>
     <h3>Transportcapaciteit</h3>
-    <p>Vrachtwagen-konvooien putten uit een gedeelde, eindige pool (Transport-tab, ~20 ton/wagen). Elke 5 dagen komt er via productie in het thuisland een kleine aanvulling bij. Vijandelijke aanvallen op corridors, nodes of konvooien-in-transit schakelen vrachtwagens permanent uit — de pool krimpt dan blijvend. Zonder beschikbare wagens wordt een vrachtwagen-verzending geweigerd (probeer een andere modus of wacht op capaciteit).</p>
+    <p>Vrachtwagens, helikopters en treinstellen putten elk uit hun eigen gedeelde, eindige pool (Transport-tab). Vrachtwagen ~20 ton/wagen, helikopter ~2 ton, treinstel ~400 ton — elk groeit geleidelijk via productie in het thuisland (vrachtwagens het snelst, treinstellen het traagst). Vijandelijke aanvallen op corridors, nodes of konvooien-in-transit schakelen voertuigen permanent uit — de pool krimpt dan blijvend. Zonder beschikbare voertuigen in een modus wordt een verzending in die modus geweigerd (probeer een andere modus of wacht op capaciteit). Strategische hubs krijgen bovendien een vaste dagelijkse aanvoer vanuit het thuisland (+1,1% van de capaciteit per klasse, los van het corridornetwerk) — ze raken dus nooit permanent leeg.</p>
+    <h3>Spoorwegnetwerk, frontlijn en bruggen</h3>
+    <p>Het spoorwegnetwerk ligt vanaf dag 1 vast getekend en verandert niet van vorm. Een corridor-segment kan wel <strong>tijdelijk afgesneden</strong> raken: door sabotage van een brug (7 dagen onbruikbaar, zie kaartmarkering 🌉→✕) of doordat een node in de keten nog niet door eigen troepen is "gezuiverd" terwijl er vijandelijke eenheden in de buurt zitten (grijze gestippelde lijn met 🚧 op de kaart). Zodra je troepen een gebied binnentrekken, telt het blijvend als gezuiverd. Bruggen zijn altijd zichtbaar op de kaart (geografisch kenmerk, geen inlichting) en laten eenheden vlakbij een rivier bijna op normale snelheid oversteken. Zonder werkende brug kan een eenheid zelfstandig oversteken door Class IX (pioniersmateriaal) te spenderen — trager dan via een brug, en zonder Class IX vrijwel tot stilstand.</p>
     <h3>Degradatie zonder bevoorrading</h3>
     <p>&gt;24u zonder Class I (rantsoenen): moraal daalt, desertierisico. &gt;24u zonder Class III (brandstof): voertuigen en drones staan stil. &gt;12u zonder Class V (munitie) in contact: eenheid moet terugvallen. &gt;6u zonder Class VIII (medisch) met gewonden: verliezen lopen op. Elke vijandelijke actie (op een corridor, node of eenheid) wordt minstens 1 speldag op de kaart gemarkeerd; een eigen eenheid die volledig is uitgeschakeld, een gedetecteerde vijandelijke eenheid die wordt vernietigd, of een node die is verwoest, blijft daarna <strong>permanent</strong> gemarkeerd op de kaart — dat verlies is definitief voor de rest van het offensief. Een onderbroken corridor knippert op de kaart totdat je hem bevestigt in de Alerts-tab (hij blijft daarna rood zolang hij écht kapot is, maar knippert niet meer).</p>
     <h3>Win- en verliesvoorwaarden</h3>
@@ -2684,13 +2841,15 @@ function showLegendModal() {
   html += legendRow(`<div class="legend-swatch line" style="background:#4caf50"></div>`, 'Groen — veilig', 'Normale doorvoer, lage kwetsbaarheid.');
   html += legendRow(`<div class="legend-swatch line" style="background:#ffbf00"></div>`, 'Oranje — onder druk', 'Kwetsbaarheid &gt;35% — merkbaar transportverlies.');
   html += legendRow(`<div class="legend-swatch line" style="background:#ff3333"></div>`, 'Rood, knipperend', 'Onderbroken (&gt;40% uitval in 6u) — knippert tot bevestigd in de Alerts-tab; blijft daarna rood staan zolang echt kapot.');
-  html += legendRow(`<div class="legend-swatch line" style="background:#c8c8c8;height:5px;"></div>`, 'Dikke effen lijn', 'Spoorweg — hoge capaciteit, alleen tussen hubs/distributiepunten.');
-  html += legendRow(`<div class="legend-swatch line" style="background:#a87d4f;height:3px;"></div>`, 'Dunne effen lijn', 'Weg — standaard, overal mogelijk.');
-  html += legendRow(`<div class="legend-swatch line" style="background:#4aa3d1;height:4px;border-top:2px dashed #0c0d0a;"></div>`, 'Gestippelde blauwe lijn', 'Water/pontonbrug — waar een corridor een rivier kruist, lage capaciteit.');
+  html += legendRow(`<div class="legend-swatch line" style="background:#c8c8c8;height:5px;"></div>`, 'Dikke effen lijn 🔒', 'Spoorweg — vast netwerk tussen alle hubs/distributiepunten, niet uitbreidbaar/ontmantelbaar.');
+  html += legendRow(`<div class="legend-swatch line" style="background:#a87d4f;height:3px;"></div>`, 'Dunne effen lijn', 'Weg — door spelers aan te leggen, overal mogelijk.');
+  html += legendRow(`<div class="legend-swatch line" style="background:#4aa3d1;height:4px;border-top:2px dashed #0c0d0a;"></div>`, 'Gestippelde blauwe lijn', 'Water/pontonbrug — speler-aangelegde oversteek waar geen vaste brug ligt, lage capaciteit.');
   html += legendRow(`<div class="legend-swatch line" style="background:#ffbf00;height:3px;opacity:.5;"></div>`, 'Gedimd + gestippeld amber', 'Corridor in aanleg — nog niet operationeel.');
+  html += legendRow(`<div class="legend-swatch line" style="background:#777777;height:3px;opacity:.5;"></div>`, 'Grijze gestippelde lijn 🚧', 'Afgesneden door vijandelijke aanwezigheid — een node in de keten is nog niet door eigen troepen gezuiverd.');
+  html += legendRow(`🌉`, 'Brugicoon op de kaart', 'Vaste brug waar een corridor een rivier kruist — altijd zichtbaar, versnelt oversteken van nabije eenheden. Rood ✕ = gesaboteerd (7 dagen onbruikbaar).');
   html += legendRow(`🛡`, 'Schild-icoon op de lijn', 'Escorte actief — kwetsbaarheid verlaagd, één eenheid 24u gebonden.');
   html += legendRow(`<div class="legend-swatch round" style="background:#4caf50;width:6px;height:6px;"></div>`, 'Kleine gedimde stip langs een lijn', 'Achtergrondstroom — automatische hub→node-doorvoer, kleur = klasse.');
-  html += legendRow(`🖱️`, 'Rechtsklik op een node', 'Contextmenu: corridor koppelen vanaf hier, of loskoppelen van een bestaande corridor. Tijdens het koppelen lichten geldige doelen geel op.');
+  html += legendRow(`🖱️`, 'Rechtsklik op een node', 'Contextmenu: corridor koppelen vanaf hier, of loskoppelen van een bestaande corridor (niet voor vaste spoorlijnen). Tijdens het koppelen lichten geldige doelen geel op.');
   html += `</div>`;
 
   html += `<div class="legend-section-title">Eenheden</div><div class="legend-grid">`;
