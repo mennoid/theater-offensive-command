@@ -15,7 +15,7 @@ const CFG = {
   PHASES_PER_DAY: 6,
   PHASE_HOURS: 4,
   MAX_DAYS: 90,
-  PHASE_MS_BASE: 10000,          // reële ms per fase bij 1x ( => 60s/dag )
+  PHASE_MS_BASE: 60000,          // reële ms per fase bij 1x ( => 6min/dag )
   SUPPORT_RANGE_KM: 150,          // "De 150 km-drempel"
   TRUCK_RANGE_KM: 250,
   DRONE_LOGISTIC_RANGE_KM: 20,
